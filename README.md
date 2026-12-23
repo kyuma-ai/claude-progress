@@ -21,7 +21,7 @@ PowerShell を開いて、次の全部をコピーして貼り、Enter を押す
 }
 ```
 
-- 非公開のリポジトリなので、初回は GitHub のログイン画面が開く。見る権限のあるアカウントでログインする。
+- GitHub のアカウントやログインは要らない。
 - Git がなければ先に入れる(Windows の確認画面が出たら「はい」)。Claude Code は入れないので、別に入れておく。
 - `ユーザーフォルダー\claude-progress` に入り、`~/.claude/CLAUDE.md` に下の「Claude への指示」を足して、アプリが開く。
 
@@ -53,17 +53,17 @@ PowerShell を開いて、次の全部をコピーして貼り、Enter を押す
 
 ```json
 {
-  "title": "GFM並列の改善",
+  "title": "売上レポートの作成",
   "session": "<セッションID>",
   "left_min": 12,
   "steps": [
-    {"name": "原因の分析", "status": "done"},
-    {"name": "PSIMでの検証", "status": "running", "percent": 40},
+    {"name": "データの確認", "status": "done"},
+    {"name": "集計", "status": "running", "percent": 40},
     {"name": "グラフ作成", "status": "todo"}
   ],
   "jobs": [
-    {"name": "分担 5:1", "start": "2026-12-22T16:24:00", "expect_min": 9,
-     "done_file": "C:/path/to/result.npz", "pid": 1234}
+    {"name": "3年分の集計", "start": "2026-12-22T16:24:00", "expect_min": 9,
+     "done_file": "C:/path/to/result.csv", "pid": 1234}
   ]
 }
 ```
