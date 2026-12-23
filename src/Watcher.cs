@@ -445,6 +445,8 @@ namespace ClaudeProgress
             bool shell = status == "shell", rest = status == "idle" || shell;   // shell: Claude の番は終わり、裏の処理だけが動いている
             if (rest) it.State = shell || it.Background.Count > 0 ? State.Background : State.Idle;
             else it.State = status != "busy" || asks ? State.Waiting : State.Busy;
+            // /bg や --bg のセッションは、/exit や窓を閉じただけではプロセスが残る。どの画面でも開かれておらず、動いてもいなければ、閉じたものとして扱う
+            if (it.State == State.Idle && Json.Str(d, "kind") == "bg" && Json.Str(d, "unwatched") == "True") return null;
             // 作業の開始時刻。途中で確認待ちを挟んでも数え直さない
             if (rest) turnStart[id] = DateTime.MaxValue;
             else if (!turnStart.ContainsKey(id)) turnStart[id] = Json.Time(d, "promptedAt") ?? changed;
