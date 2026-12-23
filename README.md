@@ -1,8 +1,29 @@
 # Claude 進捗
 
 起動中の Claude Code の進み具合を、いつも見えるところに出しておく Windows アプリ。
-`ClaudeProgress.exe` をダブルクリックで開く(リポジトリには入れていない。最初に下の「作り直す」で作る)。
+`ClaudeProgress.exe` をダブルクリックで開く(リポジトリには入れていない。下の「入れ方」で作る)。
 読むだけで、通信はせず、Claude のファイルも書き換えない。
+
+## 入れ方
+
+PowerShell を開いて、次の全部をコピーして貼り、Enter を押す。更新するときも同じ。
+
+```powershell
+& {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    winget install --id Git.Git -e --source winget --accept-source-agreements --accept-package-agreements
+    $env:Path += ";$env:ProgramFiles\Git\cmd"
+  }
+  $d = "$HOME\claude-progress"
+  if (Test-Path "$d\.git") { git -C $d pull --ff-only } else { git clone https://github.com/kyuma-ai/claude-progress.git $d }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'ダウンロードできませんでした。上の表示を確認してください。'; return }
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$d\install.ps1"
+}
+```
+
+- 非公開のリポジトリなので、初回は GitHub のログイン画面が開く。見る権限のあるアカウントでログインする。
+- Git がなければ先に入れる(Windows の確認画面が出たら「はい」)。Claude Code は入れないので、別に入れておく。
+- `ユーザーフォルダー\claude-progress` に入り、`~/.claude/CLAUDE.md` に下の「Claude への指示」を足して、アプリが開く。
 
 ## 操作
 
@@ -56,8 +77,8 @@
 
 ## Claude への指示
 
-別の PC で使うときは、次の全文を `~/.claude/CLAUDE.md`(Windows では `C:\Users\<ユーザー名>\.claude\CLAUDE.md`)に貼る。
-ファイルがなければ作り、すでにあれば末尾に足す。貼ったあとに開いたセッションから、%と工程が出る。
+`install.ps1` が、次の全文を `~/.claude/CLAUDE.md`(`C:\Users\<ユーザー名>\.claude\CLAUDE.md`)に足す。足したあとに開いたセッションから、%と工程が出る。
+すでに指示があるときは変えない。文面を新しくしたいときは、手で貼り替える。
 
 ```markdown
 # 進捗ファイル
