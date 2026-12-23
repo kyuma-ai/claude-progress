@@ -310,10 +310,22 @@ namespace ClaudeProgress
             var s = new List<string>();
             if (p.Steps.Count > 0) s.Add(p.Steps.Count(x => x.Status == "完了") + " / " + p.Steps.Count + " 工程が完了");
             if (p.Jobs.Count > 0) s.Add("計算 " + p.Jobs.Count(x => x.State == "完了") + " / " + p.Jobs.Count + " 件完了");
-            if (p.LeftSec > 0) s.Add("残り 約" + Text.Span(Math.Max(60, p.LeftSec)) + "(経過時間からの見込み)");
+            if (p.LeftSec > 0) s.Add("計算の残り 約" + Text.Span(Math.Max(60, p.LeftSec)));
             return string.Join("、", s);
         }
+        /// Claude が書いた見込みを { 時刻, 残り } で返す。長いほど粗く丸める。見込みがなければ null
+        static string[] Eta(Item i, DateTime now)
+        {
+            if (!i.Estimating || i.LeftSec == null) return null;
+            bool late = i.LeftSec <= 0, wait = i.State == State.Waiting;
+            double m = i.LeftSec.Value / 60, unit = m < 30 ? 1 : m < 180 ? 5 : 10;
+            string left = late ? "予想より長引いています" : (wait ? "返事のあと 約" : "あと 約") + Text.Span(Math.Ceiling(m / unit) * unit * 60);
+            if (wait) return new[] { "", left };   // 返事がいつになるか分からないので、時刻は出さない
+            var t = now.AddMinutes(m); long tick = TimeSpan.FromMinutes(unit).Ticks;
+            return new[] { Text.Clock(new DateTime((t.Ticks + tick / 2) / tick * tick)) + "ごろ", left };
+        }
         static string Pct(double f) { return Math.Floor(f * 100 + 1e-6) + "%"; }
+        static string MiniEta(Item i, DateTime now) { var e = Eta(i, now); return e == null || e[0] == "" ? "" : i.LeftSec <= 0 ? "  予想より長引き中" : "  " + e[0] + "完了"; }
         /// ミニ表示の2行目。細かい操作は出さず、今の工程だけを出す
         static string MiniDetail(Item i)
         {
@@ -344,7 +356,7 @@ namespace ClaudeProgress
             var b = new StringBuilder();
             foreach (var i in items)
             {
-                b.Append(i.Key).Append(i.Name).Append(Status(i, now)).Append(i.Prompt).Append(NowText(i, now)).Append(open.Contains(i.Key)).Append(i.Informed);
+                b.Append(i.Key).Append(i.Name).Append(Status(i, now)).Append(i.Prompt).Append(NowText(i, now)).Append(open.Contains(i.Key)).Append(i.Informed).Append(i.Estimating).Append(string.Join(" ", Eta(i, now) ?? new string[0]));
                 foreach (var g in i.Background) b.Append(g.Label).Append(Age(g, now));
                 if (i.Progress == null) continue;
                 b.Append(i.Progress.Title).Append(i.Progress.Note).Append(i.Progress.Fraction.ToString("F3")).Append(Sub(i.Progress));
@@ -364,7 +376,7 @@ namespace ClaudeProgress
             string act = NowText(i, now);
             if (act != null) { var t = T("今: " + act, 13, i.State == State.Waiting ? "Warn" : "Fg", false, true); t.Margin = new Thickness(17, 3, 0, 0); p.Children.Add(t); }
             foreach (var b in i.Background) p.Children.Add(Row(Pad(T("裏で実行中: " + b.Label, 12.5, "Fg", false, more)), T(Age(b, now), 12.5, "Sub"), 3));
-            if (i.Progress != null) Detail(p, i, more); else NoPercent(p, i, now, more);
+            if (i.Progress != null) Detail(p, i, now, more); else NoPercent(p, i, now, more);
             var c = new Border { Child = p, Padding = new Thickness(0, 11, 0, 11), Background = Brushes.Transparent, Cursor = Cursors.Hand, ToolTip = more ? null : "クリックで詳しく表示" };
             ToolTipService.SetInitialShowDelay(c, 1200);
             if (line) { c.BorderThickness = new Thickness(0, 1, 0, 0); c.SetResourceReference(Border.BorderBrushProperty, "Line"); }
@@ -384,20 +396,35 @@ namespace ClaudeProgress
             }
             if (i.State == State.Idle && !more) return;
             var t = T("%なし: 進捗の指示が届く前に開いたセッションです。開き直すか、次の文を送ると出ます。", 12.5, "Sub", false, true); t.Margin = new Thickness(17, 3, 0, 0); p.Children.Add(t);
-            var copy = T("送る文をコピー", 12.5, "Accent"); copy.Margin = new Thickness(17, 2, 0, 0); copy.HorizontalAlignment = HorizontalAlignment.Left;
+            var copy = CopyAsk(); copy.Margin = new Thickness(17, 2, 0, 0); copy.HorizontalAlignment = HorizontalAlignment.Left;
+            p.Children.Add(copy);
+        }
+        TextBlock CopyAsk()
+        {
+            var copy = T("送る文をコピー", 12.5, "Accent");
             copy.MouseLeftButtonDown += (o, e) =>
             {
                 e.Handled = true;   // 項目の開閉はしない
                 try { Clipboard.SetText(Ask); copy.Text = "コピーしました"; } catch (System.Runtime.InteropServices.ExternalException) { copy.Text = "コピーできませんでした。もう一度押してください"; }
             };
-            p.Children.Add(copy);
+            return copy;
         }
 
-        void Detail(StackPanel p, Item i, bool more)
+        void Detail(StackPanel p, Item i, DateTime now, bool more)
         {
             var f = i.Progress;
             if (f.Title != i.Name) { var t = T(f.Title, 14, "Fg", true, true); t.Margin = new Thickness(0, 10, 0, 0); p.Children.Add(t); }
-            p.Children.Add(T(Math.Floor(f.Fraction * 100 + 1e-6) + " %", 34, "Fg", true));
+            var big = T(Math.Floor(f.Fraction * 100 + 1e-6) + " %", 34, "Fg", true); var eta = Eta(i, now);
+            if (!i.Estimating) p.Children.Add(big);
+            else
+            {
+                var r = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
+                bool clock = eta != null && eta[0] != "";
+                r.Children.Add(T(clock ? "完了予想 " + eta[0] : eta != null ? "完了予想" : "完了予想はまだ届いていません", clock ? 15 : 12.5, clock ? "Fg" : "Sub", clock));
+                var l = eta != null ? T(eta[1], 12.5, "Sub") : CopyAsk(); l.Margin = new Thickness(0, 1, 0, 6); r.Children.Add(l);
+                foreach (TextBlock t in r.Children) t.HorizontalAlignment = HorizontalAlignment.Right;
+                p.Children.Add(Row(big, r));
+            }
             p.Children.Add(Progress(f.Fraction, 8));
             foreach (var s in new[] { Sub(f), f.Note }) if (!string.IsNullOrEmpty(s)) { var t = T(s, 12.5, "Sub", false, true); t.Margin = new Thickness(0, 4, 0, 0); p.Children.Add(t); }
             if (f.Done && !more) return;   // 終わったものは短く。クリックで工程を出す
@@ -433,7 +460,7 @@ namespace ClaudeProgress
             var m = items.FirstOrDefault(); var f = m == null ? null : m.Progress;
             string pct = f == null ? "" : Math.Floor(f.Fraction * 100 + 1e-6) + "%  ";
             miniTitle.Text = m == null ? "Claude は起動していません" : pct + (f != null ? f.Title : m.Name);
-            miniSub.Text = m == null ? "" : Status(m, now) + MiniDetail(m) + (busy + wait + back > 1 ? "  ほか" + (busy + wait + back - 1) + "件" : "");
+            miniSub.Text = m == null ? "" : Status(m, now) + MiniEta(m, now) + MiniDetail(m) + (busy + wait + back > 1 ? "  ほか" + (busy + wait + back - 1) + "件" : "");
             miniDot.SetResourceReference(Shape_Fill, m == null ? "Sub" : ColorOf(m));
             miniBar.Children.Clear(); if (f != null) miniBar.Children.Add(Progress(f.Fraction, 2));
             Title = m == null ? "Claude 進捗" : pct + (m.State == State.Idle ? "" : Status(m, now) + " - ") + (f != null ? f.Title : m.Name);

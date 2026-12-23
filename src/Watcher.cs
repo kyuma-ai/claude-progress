@@ -262,6 +262,7 @@ namespace ClaudeProgress
         public List<Step> Steps = new List<Step>();
         public List<Job> Jobs = new List<Job>();
         public double Fraction, LeftSec;
+        public double? Told;   // Claude が書いた、全部終わるまでの見込み(書いた時点からの秒数)
         public bool Estimated, Done;
 
         public static string Norm(string s)
@@ -281,7 +282,7 @@ namespace ClaudeProgress
             if (d == null) return null;
             var p = new ProgressFile
             {
-                Path = path, Written = File.GetLastWriteTime(path), Session = Json.Str(d, "session"), Note = Json.Str(d, "note"),
+                Path = path, Written = File.GetLastWriteTime(path), Session = Json.Str(d, "session"), Note = Json.Str(d, "note"), Told = Json.Num(d, "left_min") * 60,
                 Title = Json.Str(d, "title") ?? System.IO.Path.GetFileNameWithoutExtension(path)
             };
             foreach (var s in Json.List(d, "steps"))
@@ -376,13 +377,18 @@ namespace ClaudeProgress
     class Item
     {
         public string Key, Name, Folder, Prompt, Now;
-        public DateTime NowAt, Since;
+        public DateTime NowAt, Since, Asked;   // Asked: 今の依頼を受けた時刻(裏の計算が終わって動き出しても変わらない)
         public State State;
         public int MorePending;
         public bool Informed = true;
         public List<Action1> Background = new List<Action1>();
         public ProgressFile Progress;
+        public bool Estimating;    // 完了予想を出す場面か(作業中で、この依頼の進捗が書かれている)
+        public double? LeftSec;    // Claude の見込みの残り。書かれていなければ null、予想の時刻を過ぎたら負
     }
+
+    /// 進捗を書いてから、実際に動いていた秒数。返事待ちと PC のスリープ中は数えない
+    class Clock { public DateTime Written, Polled; public double Used; }
 
     class Watcher
     {
@@ -392,6 +398,7 @@ namespace ClaudeProgress
         readonly Dictionary<string, Dictionary<string, object>> lastGood = new Dictionary<string, Dictionary<string, object>>();
         readonly Dictionary<string, ProgressFile> lastProgress = new Dictionary<string, ProgressFile>();
         readonly Dictionary<string, DateTime> turnStart = new Dictionary<string, DateTime>();
+        readonly Dictionary<string, Clock> clocks = new Dictionary<string, Clock>();
 
         public Watcher(string claudeDir, string progressDir) { this.claudeDir = claudeDir; this.progressDir = progressDir; }
 
@@ -435,13 +442,15 @@ namespace ClaudeProgress
                 it.Background = log.Background.Values.Where(b => b.At >= begun).OrderBy(b => b.At).ToList();
             }
             bool asks = log != null && log.Pending.Any(p => p.Asks);
-            if (status == "idle") it.State = it.Background.Count > 0 ? State.Background : State.Idle;
+            bool shell = status == "shell", rest = status == "idle" || shell;   // shell: Claude の番は終わり、裏の処理だけが動いている
+            if (rest) it.State = shell || it.Background.Count > 0 ? State.Background : State.Idle;
             else it.State = status != "busy" || asks ? State.Waiting : State.Busy;
             // 作業の開始時刻。途中で確認待ちを挟んでも数え直さない
-            if (status == "idle") turnStart[id] = DateTime.MaxValue;
+            if (rest) turnStart[id] = DateTime.MaxValue;
             else if (!turnStart.ContainsKey(id)) turnStart[id] = Json.Time(d, "promptedAt") ?? changed;
             else if (turnStart[id] == DateTime.MaxValue) turnStart[id] = changed;
-            it.Since = it.State == State.Busy ? turnStart[id] : it.State == State.Background ? it.Background[0].At : changed;
+            it.Asked = Json.Time(d, "promptedAt") ?? (rest ? DateTime.MinValue : turnStart[id]);
+            it.Since = it.State == State.Busy ? turnStart[id] : it.State == State.Background && it.Background.Count > 0 ? it.Background[0].At : changed;
             if (it.State == State.Busy || it.State == State.Waiting)
             {
                 var a = log == null ? null : (asks ? log.Pending.Last(p => p.Asks) : log.Pending.LastOrDefault());
@@ -498,11 +507,25 @@ namespace ClaudeProgress
                 if (owner.Progress != null || stale) return;
                 owner.Progress = p;
                 if (owner.State == State.Idle && p.Jobs.Any(j => j.State == "計算中")) owner.State = State.Background;
+                Estimate(owner, p, now);
                 return;
             }
             // 閉じたセッションの進捗は出さない。ただし、残していった計算のプロセスがまだ動いている間は出す
             if (!p.Jobs.Any(j => j.Live)) return;
             items.Add(new Item { Key = p.Path, Name = p.Title, Progress = p, Since = p.Written, State = State.Background });
+        }
+
+        /// 完了予想。Claude が書いた見込みから、そのあと動いていた時間を引くだけで、アプリでは予測しない
+        void Estimate(Item o, ProgressFile p, DateTime now)
+        {
+            Clock c;
+            if (!clocks.TryGetValue(o.Key, out c) || c.Written != p.Written)
+                clocks[o.Key] = c = new Clock { Written = p.Written, Polled = now, Used = Math.Max(0, (now - p.Written).TotalSeconds) };
+            if (o.State == State.Busy || o.State == State.Background) c.Used += Math.Min(5, (now - c.Polled).TotalSeconds);
+            c.Polled = now;
+            // 前の依頼のときの進捗しかなければ、今の依頼の予想はまだない
+            if (p.Done || o.State == State.Idle || p.Written < o.Asked) return;
+            o.Estimating = true; o.LeftSec = p.Told - c.Used;
         }
     }
 }
