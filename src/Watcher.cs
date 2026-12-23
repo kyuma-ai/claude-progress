@@ -68,10 +68,10 @@ namespace ClaudeProgress
         readonly string path;
         long offset;
         public readonly List<Action1> Pending = new List<Action1>();
-        public readonly List<Action1> Recent = new List<Action1>();
         public readonly Dictionary<string, Action1> Background = new Dictionary<string, Action1>();
         readonly HashSet<string> known = new HashSet<string>();
         public string Prompt;
+        public bool Informed;   // 進捗ファイルを書く指示(CLAUDE.md)を読み込んでいるか
         static readonly Regex ResultId = new Regex("\"tool_use_id\":\"([^\"]+)\"", RegexOptions.Compiled);
         static readonly Regex TaskId = new Regex(@"<task-id>\s*(\w+)\s*</task-id>", RegexOptions.Compiled);
         static readonly Regex BgStart = new Regex(@"^\s*Command running in background with ID: (\w+)", RegexOptions.Compiled);
@@ -83,7 +83,7 @@ namespace ClaudeProgress
         {
             using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
-                if (f.Length < offset) { offset = 0; Pending.Clear(); Recent.Clear(); Background.Clear(); known.Clear(); }
+                if (f.Length < offset) { offset = 0; Pending.Clear(); Background.Clear(); known.Clear(); }
                 if (f.Length == offset) return;
                 f.Position = offset;
                 var chunk = new byte[1 << 20];
@@ -109,6 +109,8 @@ namespace ClaudeProgress
         void Row(string s)
         {
             string head = s.Length > 600 ? s.Substring(0, 600) : s;
+            // CLAUDE.md を読み込むたびに(開いたとき、会話を圧縮したとき)、本文つきで1行残る
+            if (!Informed && s.Contains("\"type\":\"instructions\"") && s.Contains("\"type\":\"attachment\"") && s.Contains("ClaudeProgress")) { Informed = true; return; }
             bool started = head.Contains("\"type\":\"call-started\"");
             bool user = !started && head.Contains("\"type\":\"user\"");
             bool queue = !started && !user && head.Contains("\"type\":\"queue-operation\"");
@@ -141,14 +143,11 @@ namespace ClaudeProgress
         {
             if (id == null || !known.Add(id)) return;
             name = name ?? "";
-            var a = new Action1
+            Pending.Add(new Action1
             {
                 Id = id, Label = Labels.For(name, input), At = at ?? DateTime.Now,
                 Asks = name == "AskUserQuestion" || name == "ExitPlanMode"
-            };
-            Pending.Add(a);
-            Recent.Add(a);
-            if (Recent.Count > 8) Recent.RemoveAt(0);
+            });
         }
 
         void User(Dictionary<string, object> d)
@@ -246,12 +245,13 @@ namespace ClaudeProgress
         }
     }
 
-    class Step { public string Name, Status; }
+    class Step { public string Name, Status; public double? Fraction; }   // Fraction: 進行中で手がかりがないときは null
 
     class Job
     {
         public string Name, State, Note;   // State: 完了 / 計算中 / 停止 / 待機
         public double Fraction, Weight, LeftSec;
+        public bool Live;   // プロセスが今も動いていると確かめられた
     }
 
     /// 進捗ファイル1つ分。書き方は README.md を参照
@@ -285,21 +285,28 @@ namespace ClaudeProgress
                 Title = Json.Str(d, "title") ?? System.IO.Path.GetFileNameWithoutExtension(path)
             };
             foreach (var s in Json.List(d, "steps"))
-                p.Steps.Add(new Step { Name = Json.Str(s, "name") ?? "", Status = Norm(Json.Str(s, "status")) });
+                p.Steps.Add(new Step { Name = Json.Str(s, "name") ?? "", Status = Norm(Json.Str(s, "status")), Fraction = Json.Num(s, "percent") / 100 });
             foreach (var j in Json.List(d, "jobs")) p.Jobs.Add(LoadJob(j, now));
 
             double total = p.Jobs.Sum(j => j.Weight);
             double jobs = total > 0 ? p.Jobs.Sum(j => j.Weight * j.Fraction) / total : 0;
             p.LeftSec = p.Jobs.Count > 0 ? p.Jobs.Max(j => j.LeftSec) : 0;
+            // 工程ごとの%。進行中は、書かれた percent、なければ計算ジョブの平均。どちらもなければ「分からない」のままにする
+            foreach (var s in p.Steps)
+            {
+                if (s.Status == "完了") s.Fraction = 1;
+                else if (s.Status == "未着手") s.Fraction = 0;
+                else if (s.Fraction == null && s.Status == "進行中" && total > 0) s.Fraction = jobs;
+                if (s.Fraction != null && s.Status != "完了") s.Fraction = Math.Max(0, Math.Min(.99, s.Fraction.Value));
+            }
             var percent = Json.Num(d, "percent");
             if (percent.HasValue) p.Fraction = percent.Value / 100;
             else if (p.Steps.Count == 0) { p.Fraction = jobs; p.Estimated = p.LeftSec > 0; }
             else
             {
-                // 計算ジョブは「進行中」の工程の中身として数える
-                int running = p.Steps.Count(s => s.Status == "進行中");
-                p.Fraction = (p.Steps.Count(s => s.Status == "完了") + running * jobs) / p.Steps.Count;
-                p.Estimated = running > 0 && p.LeftSec > 0;
+                // 全体は工程ごとの%の平均。%の分からない進行中の工程は、半分まで進んだとみなす
+                p.Fraction = p.Steps.Sum(s => s.Fraction ?? (s.Status == "進行中" ? .5 : 0)) / p.Steps.Count;
+                p.Estimated = p.LeftSec > 0 && p.Steps.Any(s => s.Status == "進行中");
             }
             p.Fraction = Math.Max(0, Math.Min(1, p.Fraction));
             p.Done = p.Steps.Count > 0 ? p.Steps.All(s => s.Status == "完了") : p.Jobs.Count > 0 ? p.Jobs.All(j => j.State == "完了") : p.Fraction >= 1;
@@ -324,7 +331,7 @@ namespace ClaudeProgress
             }
             else if (start.HasValue && start.Value <= now)
             {
-                double e = (now - start.Value).TotalSeconds; r.State = "計算中";
+                double e = (now - start.Value).TotalSeconds; r.State = "計算中"; r.Live = pid.HasValue;
                 if (expect > 0)
                 {
                     r.Fraction = Math.Min(.99, e / expect); r.LeftSec = Math.Max(0, expect - e);
@@ -365,14 +372,15 @@ namespace ClaudeProgress
         }
     }
 
-    /// 画面の1項目(1セッション、またはセッションの終わった進捗ファイル)
+    /// 画面の1項目(1セッション、または閉じたセッションが残した計算)
     class Item
     {
         public string Key, Name, Folder, Prompt, Now;
         public DateTime NowAt, Since;
         public State State;
         public int MorePending;
-        public List<Action1> Background = new List<Action1>(), Recent = new List<Action1>();
+        public bool Informed = true;
+        public List<Action1> Background = new List<Action1>();
         public ProgressFile Progress;
     }
 
@@ -423,8 +431,7 @@ namespace ClaudeProgress
             var log = LogOf(id);
             if (log != null)
             {
-                it.Prompt = log.Prompt;
-                it.Recent = log.Recent.ToList();
+                it.Prompt = log.Prompt; it.Informed = log.Informed;
                 it.Background = log.Background.Values.Where(b => b.At >= begun).OrderBy(b => b.At).ToList();
             }
             bool asks = log != null && log.Pending.Any(p => p.Asks);
@@ -472,6 +479,7 @@ namespace ClaudeProgress
             if (!Directory.Exists(progressDir)) return list;
             foreach (var f in Directory.GetFiles(progressDir, "*.json"))
             {
+                if (File.GetLastWriteTime(f) < now.AddDays(-3)) continue;   // 古いファイルが溜まっても遅くならないように
                 ProgressFile p = null;
                 try { p = ProgressFile.Load(f, now); } catch (Exception) { }
                 if (p != null) lastProgress[f] = p; else lastProgress.TryGetValue(f, out p);
@@ -485,18 +493,16 @@ namespace ClaudeProgress
             var owner = items.FirstOrDefault(i => p.Session != null && i.Key == p.Session);
             if (owner != null)
             {
+                owner.Informed = true;   // 一度でも書いていれば、指示は届いている
                 bool stale = p.Done && owner.State == State.Busy && owner.Since > p.Written;   // 次の依頼が始まったら、終わった進捗は下げる
                 if (owner.Progress != null || stale) return;
                 owner.Progress = p;
                 if (owner.State == State.Idle && p.Jobs.Any(j => j.State == "計算中")) owner.State = State.Background;
                 return;
             }
-            if (p.Written < now.AddHours(-24)) return;
-            items.Add(new Item
-            {
-                Key = p.Path, Name = p.Title, Progress = p, Since = p.Written,
-                State = p.Jobs.Any(j => j.State == "計算中") ? State.Background : State.Idle
-            });
+            // 閉じたセッションの進捗は出さない。ただし、残していった計算のプロセスがまだ動いている間は出す
+            if (!p.Jobs.Any(j => j.Live)) return;
+            items.Add(new Item { Key = p.Path, Name = p.Title, Progress = p, Since = p.Written, State = State.Background });
         }
     }
 }
